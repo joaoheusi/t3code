@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  EnvironmentId,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type Project,
@@ -14,6 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -21,6 +23,11 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
+import * as WorktreeHandlers from "./toolkits/worktree/handlers.ts";
+import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
+import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 import * as WorktreeReuseService from "./WorktreeReuseService.ts";
 
 const projectId = ProjectId.make("project:reuse");
@@ -198,8 +205,20 @@ it.effect("a worktree's branch fast-forwards to origin only while nothing would 
 
 it.effect("a branch with no worktree is reported and fast-forwarded as a ref", () =>
   Effect.gen(function* () {
-    const { repo, git, pushFrom, state, fastForward } = yield* repositories;
+    const { repo, shells, git, pushFrom, state, fastForward } = yield* repositories;
     const target = { projectId, branch: "solo" };
+
+    // A thread with no worktree path works in the project root, which has main checked out.
+    shells.current = [
+      owner(
+        null as unknown as string,
+        { status: "running", activeRunId: "run-1" } as Partial<OrchestrationV2ThreadShell>,
+      ),
+    ];
+    expect(yield* fastForward({ projectId, branch: "main" }).pipe(Effect.flip)).toMatchObject({
+      code: "worktree_in_use",
+    });
+    shells.current = [];
     const originCommit = yield* pushFrom("solo");
 
     expect(yield* state(target)).toMatchObject({
@@ -253,4 +272,85 @@ it.effect("permanent mistakes are invalid requests and a failed fetch can be ret
       code: "orchestration_error",
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("outside clients read worktree state, and need write access to fast-forward", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const callAs = (
+      tool: "t3_worktree_state" | "t3_worktree_fast_forward",
+      access: "read-only" | "full-access",
+      capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
+    ) => {
+      const dependencies = Layer.mergeAll(
+        Layer.succeed(McpInvocationContext.McpInvocationContext, {
+          environmentId: EnvironmentId.make("environment"),
+          requestNamespace: "client:bresson",
+          thread: undefined,
+          client: { sessionId: "bresson", label: "Bresson", access },
+          issuedAt: 0,
+          capabilities: new Set(capabilities),
+        }),
+        Layer.mock(WorktreeReuseService.WorktreeReuseService)({
+          state: () =>
+            Effect.sync(() => calls.push("state")).pipe(
+              Effect.as({
+                projectId,
+                branch: "feature",
+                localBranchExists: true,
+                remoteBranchExists: true,
+                ahead: 0,
+                behind: 0,
+                worktrees: [],
+              }),
+            ),
+          fastForward: () =>
+            Effect.sync(() => calls.push("fastForward")).pipe(
+              Effect.as({
+                projectId,
+                branch: "feature",
+                worktreePath: null,
+                previousCommit: "abc",
+                commit: "abc",
+                updated: false,
+              }),
+            ),
+        }),
+        Layer.mock(WorktreeMcpService.WorktreeMcpService)({}),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        Layer.mock(ProjectService.ProjectService)({}),
+      );
+      return WorktreeToolkit.pipe(
+        Effect.flatMap((toolkit) =>
+          toolkit.handle(tool, { projectId, branch: "feature" }).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((result) => result.at(-1)?.result),
+          ),
+        ),
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(WorktreeHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+        Effect.provide(dependencies),
+      );
+    };
+
+    expect(yield* callAs("t3_worktree_state", "read-only", ["worktree"])).not.toHaveProperty(
+      "code",
+    );
+    expect(yield* callAs("t3_worktree_fast_forward", "read-only", ["worktree"])).toMatchObject({
+      code: "capability_denied",
+    });
+    for (const tool of ["t3_worktree_state", "t3_worktree_fast_forward"] as const) {
+      expect(yield* callAs(tool, "full-access", ["orchestration"])).toMatchObject({
+        code: "capability_denied",
+      });
+    }
+    expect(
+      yield* callAs("t3_worktree_fast_forward", "full-access", ["worktree"]),
+    ).not.toHaveProperty("code");
+    expect(calls).toEqual(["state", "fastForward"]);
+  }),
 );

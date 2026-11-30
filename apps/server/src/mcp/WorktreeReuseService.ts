@@ -20,6 +20,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { threadIdle } from "../storageCleanup.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { STATUS_UPSTREAM_REFRESH_ENV } from "../vcs/GitVcsDriverCore.ts";
 
 /** Reuses a branch's existing work on this host: who holds its worktree, and fast-forwards that never discard anything. */
 export class WorktreeReuseService extends Context.Service<
@@ -57,14 +58,20 @@ const make = Effect.gen(function* () {
 
   const real = (path: string) => fileSystem.realPath(path).pipe(Effect.orElseSucceed(() => path));
 
-  const run = (operation: string, cwd: string, args: ReadonlyArray<string>, timeoutMs = 15_000) =>
+  const run = (
+    operation: string,
+    cwd: string,
+    args: ReadonlyArray<string>,
+    options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv } = {},
+  ) =>
     git
       .execute({
         operation: `WorktreeReuse.${operation}`,
         cwd,
         args,
         allowNonZeroExit: true,
-        timeoutMs,
+        timeoutMs: options.timeoutMs ?? 15_000,
+        ...(options.env === undefined ? {} : { env: options.env }),
       })
       .pipe(
         Effect.mapError((error) =>
@@ -258,14 +265,17 @@ const make = Effect.gen(function* () {
     cwd: string,
     branch: string,
   ) {
+    const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
     const fetched = yield* run(
       "fetch",
       cwd,
-      ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
-      120_000,
+      ["fetch", "--quiet", "--no-tags", "--", "origin", refspec],
+      { timeoutMs: 120_000, env: STATUS_UPSTREAM_REFRESH_ENV },
     );
     if (fetched.exitCode === 0) return true;
-    if (/couldn't find remote ref/i.test(fetched.stderr)) return false;
+    // VcsProcess runs git with LANGUAGE=C, so this line is never translated.
+    const missing = `fatal: couldn't find remote ref refs/heads/${branch}`;
+    if (fetched.stderr.split(/\r?\n/).includes(missing)) return false;
     return yield* failure(
       "orchestration_error",
       `git fetch origin failed: ${fetched.stderr.trim() || `exit ${fetched.exitCode}`}`,
@@ -293,6 +303,26 @@ const make = Effect.gen(function* () {
       "--porcelain",
       "--untracked-files=normal",
     ]).pipe(Effect.map((output) => output.length > 0));
+
+  /** Refusal order: in use, then dirty. Run again after the fetch, which a thread can outlast. */
+  const refuseBusyWorktree = Effect.fn("WorktreeReuseService.refuseBusyWorktree")(function* (
+    project: Pick<Project, "id" | "workspaceRoot">,
+    worktree: { readonly path: string; readonly key: string },
+  ) {
+    yield* refuseLiveOwner(yield* owners(project, worktree.key, []), worktree.path);
+    if (yield* isDirty(worktree.path))
+      return yield* failure(
+        "worktree_dirty",
+        `${worktree.path} has uncommitted or untracked changes.`,
+      );
+  });
+
+  // Raw git skips the driver's ref and status caches.
+  const announceMove = (cwd: string, worktreePath: string | null) =>
+    Effect.all([
+      git.invalidateRefs(cwd),
+      ...(worktreePath === null ? [] : [git.invalidateRefs(worktreePath)]),
+    ]);
 
   const state: WorktreeReuseService["Service"]["state"] = Effect.fn("WorktreeReuseService.state")(
     function* (input) {
@@ -351,14 +381,7 @@ const make = Effect.gen(function* () {
       return yield* failure("invalid_request", "The project has no origin remote.");
     const checkedOut = (yield* worktreeBranches(cwd)).find((entry) => entry.branch === branch);
     // Refusal order: in use, dirty, diverged, ahead.
-    if (checkedOut !== undefined) {
-      yield* refuseLiveOwner(yield* owners(target.project, checkedOut.key, []), checkedOut.path);
-      if (yield* isDirty(checkedOut.path))
-        return yield* failure(
-          "worktree_dirty",
-          `${checkedOut.path} has uncommitted or untracked changes.`,
-        );
-    }
+    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut);
     if (!(yield* fetchBranch(cwd, branch)))
       return yield* failure(
         "worktree_ahead",
@@ -390,12 +413,9 @@ const make = Effect.gen(function* () {
     };
     if (behind === 0) return result;
     if (checkedOut !== undefined) {
-      yield* succeeded("merge", checkedOut.path, [
-        "merge",
-        "--ff-only",
-        "--no-edit",
-        `refs/remotes/origin/${branch}`,
-      ]);
+      yield* refuseBusyWorktree(target.project, checkedOut);
+      yield* succeeded("merge", checkedOut.path, ["merge", "--ff-only", "--no-edit", commit]);
+      yield* announceMove(cwd, checkedOut.path);
       return result;
     }
     // Moving a branch under a checkout would leave its files behind the ref.
@@ -414,6 +434,7 @@ const make = Effect.gen(function* () {
       commit,
       previousCommit,
     ]);
+    yield* announceMove(cwd, null);
     return result;
   });
 

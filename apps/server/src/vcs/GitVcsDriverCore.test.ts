@@ -6634,6 +6634,31 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("checks out an existing branch as it is and lists it with its worktree", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        yield* git(cwd, ["branch", "existing"]);
+        const tip = yield* git(cwd, ["rev-parse", "existing"]);
+        const created = yield* driver.createWorktree({
+          cwd,
+          path: pathService.join(yield* makeTmpDir(), "existing"),
+          refName: "existing",
+        });
+        assert.equal(created.worktree.refName, "existing");
+        assert.equal(yield* git(cwd, ["rev-parse", "existing"]), tip);
+        const branches = yield* driver.listWorktreeBranches(cwd);
+        assert.deepEqual([...branches.keys()].toSorted(), [initialBranch, "existing"].toSorted());
+        assert.equal(
+          yield* fileSystem.realPath(branches.get("existing")!),
+          yield* fileSystem.realPath(created.worktree.path),
+        );
+      }),
+    );
+
     it.effect("uses parallel checkout without skipping filters or hooks", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

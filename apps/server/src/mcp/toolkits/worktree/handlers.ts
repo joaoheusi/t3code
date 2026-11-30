@@ -68,7 +68,7 @@ const handlers = {
       Effect.flatMap((reuse) => reuse.state(input)),
     ),
   ),
-  t3_worktree_fast_forward: McpToolAccess.writesEnvironment((input) =>
+  t3_worktree_fast_forward: McpToolAccess.writesWithCapability((input) =>
     requireWorktreeCapability.pipe(
       Effect.andThen(WorktreeReuseService.WorktreeReuseService),
       Effect.flatMap((reuse) => reuse.fastForward(input)),
