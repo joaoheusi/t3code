@@ -6658,12 +6658,16 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           branches.map((entry) => entry.branch).toSorted(),
           [initialBranch, "existing", "existing"].toSorted(),
         );
+        // Git lists linked worktrees in directory-read order, which varies by filesystem.
         assert.deepEqual(
-          yield* Effect.forEach(
+          (yield* Effect.forEach(
             branches.filter((entry) => entry.branch === "existing"),
             (entry) => fileSystem.realPath(entry.path),
-          ),
-          [yield* fileSystem.realPath(created.worktree.path), yield* fileSystem.realPath(forced)],
+          )).toSorted(),
+          [
+            yield* fileSystem.realPath(created.worktree.path),
+            yield* fileSystem.realPath(forced),
+          ].toSorted(),
         );
       }),
     );
