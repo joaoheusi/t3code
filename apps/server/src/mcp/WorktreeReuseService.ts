@@ -51,6 +51,12 @@ const notInProject = failure(
   "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
 );
 
+/** Masks URL credentials and caps the length, so a log line never holds a secret or a flood. */
+export const boundedDetail = (cause: unknown) =>
+  (cause instanceof Error ? cause.message : String(cause))
+    .replace(/(\/\/)[^/\s@]+@/g, "$1***@")
+    .slice(0, 500);
+
 const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -79,7 +85,10 @@ const make = Effect.gen(function* () {
 
   // Git output can quote a remote URL with credentials, so it stays in the server log.
   const gitFailed = (operation: string, cause: unknown) =>
-    Effect.logWarning("Worktree reuse git command failed", { operation, cause }).pipe(
+    Effect.logWarning("Worktree reuse git command failed", {
+      operation,
+      detail: boundedDetail(cause),
+    }).pipe(
       Effect.andThen(Effect.fail(failure("orchestration_error", `git ${operation} failed.`))),
     );
 
@@ -200,9 +209,18 @@ const make = Effect.gen(function* () {
       project = yield* loadProject(input.projectId);
     } else {
       // Any worktree lists them all, so one of them is the registered project root.
+      const notWorktree = failure(
+        "invalid_request",
+        "worktreePath is not a worktree of a registered project.",
+      );
+      if (!(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false))))
+        return yield* notWorktree;
+      // Only Git saying "not a work tree" is permanent; a timeout stays retryable.
+      const inside = yield* run("rev-parse", worktreePath, ["rev-parse", "--is-inside-work-tree"]);
+      if (inside.exitCode !== 0) return yield* notWorktree;
       const listed = yield* git
         .listWorktreePaths(worktreePath)
-        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+        .pipe(Effect.catch((cause) => gitFailed("worktree list", cause)));
       for (const candidate of listed) {
         const match = yield* projects
           .getByWorkspaceRoot(candidate)

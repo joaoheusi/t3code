@@ -139,7 +139,19 @@ const repositories = Effect.gen(function* () {
     reuse.pipe(Effect.flatMap((service) => service.state(target)));
   const fastForward = (target: WorktreeMcpTarget) =>
     reuse.pipe(Effect.flatMap((service) => service.fastForward(target)));
-  return { root, origin, repo, feature, shells, git, pushFrom, state, fastForward, fileSystem };
+  return {
+    root,
+    origin,
+    repo,
+    other,
+    feature,
+    shells,
+    git,
+    pushFrom,
+    state,
+    fastForward,
+    fileSystem,
+  };
 });
 
 it.effect("a worktree's branch fast-forwards to origin only while nothing would be lost", () =>
@@ -181,7 +193,13 @@ it.effect("a worktree's branch fast-forwards to origin only while nothing would 
       expect(refused.message).toContain("thread:owner");
     }
 
-    shells.current = [owner(feature, { settledOverride: "settled" })];
+    // A settled repository-set thread whose workspace is ready no longer holds the checkout.
+    shells.current = [
+      owner(feature, {
+        settledOverride: "settled",
+        workspace: { operationId: "op-1", state: "ready" },
+      } as unknown as Partial<OrchestrationV2ThreadShell>),
+    ];
     expect(yield* fastForward({ worktreePath: feature })).toMatchObject({
       branch: "feature",
       commit: originCommit,
@@ -372,3 +390,51 @@ it.effect("outside clients read worktree state, and need write access to fast-fo
     expect(calls).toEqual(["state", "fastForward"]);
   }),
 );
+
+it.effect("a fast-forward keeps ignored files, and a fetch moves no other branch", () =>
+  Effect.gen(function* () {
+    const { repo, other, feature, git, state, fastForward, fileSystem } = yield* repositories;
+    const target = { projectId, branch: "feature" };
+
+    // A configured mapping into a local branch must not move it during the fetch.
+    yield* git(repo, "branch", "mirror", "main");
+    const mirror = yield* git(repo, "rev-parse", "mirror");
+    yield* git(
+      repo,
+      "config",
+      "--add",
+      "remote.origin.fetch",
+      "+refs/heads/feature:refs/heads/mirror",
+    );
+
+    yield* fileSystem.writeFileString(`${repo}/.git/info/exclude`, "notes.txt\n");
+    yield* git(other, "fetch", "origin");
+    yield* git(other, "checkout", "-B", "feature", "origin/feature");
+    yield* fileSystem.writeFileString(`${other}/notes.txt`, "theirs");
+    yield* git(other, "add", "notes.txt");
+    yield* git(other, "commit", "-m", "track notes");
+    yield* git(other, "push", "origin", "feature");
+
+    expect(yield* state(target)).toMatchObject({ behind: 1, worktrees: [{ dirty: false }] });
+    expect(yield* git(repo, "rev-parse", "mirror")).toBe(mirror);
+
+    yield* fileSystem.writeFileString(`${feature}/notes.txt`, "mine");
+    expect(yield* fastForward(target).pipe(Effect.flip)).toMatchObject({
+      code: "orchestration_error",
+    });
+    expect(yield* fileSystem.readFileString(`${feature}/notes.txt`)).toBe("mine");
+
+    yield* fileSystem.remove(`${feature}/notes.txt`);
+    expect(yield* fastForward(target)).toMatchObject({ updated: true });
+    expect(yield* fileSystem.readFileString(`${feature}/notes.txt`)).toBe("theirs");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it("logs git failures without URL credentials or unbounded output", () => {
+  const detail = WorktreeReuseService.boundedDetail(
+    `fatal: unable to access 'https://user:token@example.com/repo.git/'\n${"x".repeat(2000)}`,
+  );
+  expect(detail).toContain("https://***@example.com/repo.git/");
+  expect(detail).not.toContain("token");
+  expect(detail.length).toBe(500);
+});
