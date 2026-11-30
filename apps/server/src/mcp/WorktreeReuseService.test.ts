@@ -205,7 +205,7 @@ it.effect("a worktree's branch fast-forwards to origin only while nothing would 
 
 it.effect("a branch with no worktree is reported and fast-forwarded as a ref", () =>
   Effect.gen(function* () {
-    const { repo, shells, git, pushFrom, state, fastForward } = yield* repositories;
+    const { root, repo, shells, git, pushFrom, state, fastForward } = yield* repositories;
     const target = { projectId, branch: "solo" };
 
     // A thread with no worktree path works in the project root, which has main checked out.
@@ -219,6 +219,12 @@ it.effect("a branch with no worktree is reported and fast-forwarded as a ref", (
       code: "worktree_in_use",
     });
     shells.current = [];
+    // A forced second checkout of main: advancing one would leave the other behind.
+    yield* git(repo, "worktree", "add", "-f", `${root}/second-main`, "main");
+    const doubled = yield* fastForward({ projectId, branch: "main" }).pipe(Effect.flip);
+    expect(doubled).toMatchObject({ code: "worktree_in_use" });
+    expect(doubled.message).toContain("second-main");
+    yield* git(repo, "worktree", "remove", `${root}/second-main`);
     const originCommit = yield* pushFrom("solo");
 
     expect(yield* state(target)).toMatchObject({
@@ -268,9 +274,10 @@ it.effect("permanent mistakes are invalid requests and a failed fetch can be ret
     );
 
     yield* git(repo, "remote", "set-url", "origin", `${root}/gone.git`);
-    expect(yield* state({ projectId, branch: "feature" }).pipe(Effect.flip)).toMatchObject({
-      code: "orchestration_error",
-    });
+    const unreachable = yield* state({ projectId, branch: "feature" }).pipe(Effect.flip);
+    expect(unreachable).toMatchObject({ code: "orchestration_error" });
+    // Git's own output can quote a remote URL with credentials; it stays in the server log.
+    expect(unreachable.message).not.toContain("gone.git");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

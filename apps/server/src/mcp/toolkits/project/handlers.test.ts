@@ -725,8 +725,17 @@ it.effect("a launch binds a worktree only when no other unsettled thread uses it
     );
     expect(yield* launchInto("bind-retry")).toMatchObject({ projectId });
     expect(yield* launchInto("bind-new")).toMatchObject({ code: "worktree_in_use" });
+    // Once accepted, a retry replays even after another thread took the checkout.
+    shells.push(
+      owner(ThreadId.make("thread:later"), {
+        status: "running",
+        activeRunId: "run-3",
+      } as Partial<OrchestrationV2ThreadShell>),
+    );
+    expect(yield* launchInto("bind-retry")).toMatchObject({ projectId });
     expect(launched.map((launch) => launch.threadId)).toEqual([
       launched[0]?.threadId,
+      launched[1]?.threadId,
       launched[1]?.threadId,
       launched[1]?.threadId,
     ]);

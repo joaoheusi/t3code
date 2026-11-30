@@ -296,6 +296,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 worktreePath: existingWorktree.worktreePath,
                 // The caller shares its own worktree on purpose, as `existing_worktree` advertises.
                 exclude: caller === undefined ? [threadId] : [threadId, caller.id],
+                replay: replaying,
               }),
             ),
           );

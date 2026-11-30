@@ -451,27 +451,25 @@ const make = Effect.gen(function* () {
           projectTitle: project.title,
           workspaceRoot: cwd,
         });
-      const [localBranches, checkedOut] = yield* Effect.all(
-        [
-          git.listLocalBranchNames(cwd).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => [])),
-          git
-            .listWorktreeBranches(cwd)
-            .pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map())),
-        ],
+      // A failed lookup proves nothing; workspace preparation reports what Git says.
+      const lookups = yield* Effect.all(
+        [git.listLocalBranchNames(cwd), git.listWorktreeBranches(cwd)],
         { concurrency: "unbounded" },
-      );
+      ).pipe(Effect.orElseSucceed(() => null));
+      if (lookups === null) return;
+      const [localBranches, checkedOut] = lookups;
       if (branch === undefined || !localBranches.includes(branch))
         return yield* new ThreadLaunchBranchNotFoundError({
           projectId: project.id,
           projectTitle: project.title,
           branch: branch ?? "",
         });
-      const holder = checkedOut.get(branch);
+      const holder = checkedOut.find((entry) => entry.branch === branch);
       if (holder !== undefined)
         return yield* new ThreadLaunchBranchInUseError({
           projectId: project.id,
           branch,
-          worktreePath: holder,
+          worktreePath: holder.path,
         });
       return;
     }

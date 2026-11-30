@@ -6650,11 +6650,20 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         });
         assert.equal(created.worktree.refName, "existing");
         assert.equal(yield* git(cwd, ["rev-parse", "existing"]), tip);
+        // A forced second checkout of the same branch is listed too.
+        const forced = pathService.join(yield* makeTmpDir(), "forced");
+        yield* git(cwd, ["worktree", "add", "-f", forced, "existing"]);
         const branches = yield* driver.listWorktreeBranches(cwd);
-        assert.deepEqual([...branches.keys()].toSorted(), [initialBranch, "existing"].toSorted());
-        assert.equal(
-          yield* fileSystem.realPath(branches.get("existing")!),
-          yield* fileSystem.realPath(created.worktree.path),
+        assert.deepEqual(
+          branches.map((entry) => entry.branch).toSorted(),
+          [initialBranch, "existing", "existing"].toSorted(),
+        );
+        assert.deepEqual(
+          yield* Effect.forEach(
+            branches.filter((entry) => entry.branch === "existing"),
+            (entry) => fileSystem.realPath(entry.path),
+          ),
+          [yield* fileSystem.realPath(created.worktree.path), yield* fileSystem.realPath(forced)],
         );
       }),
     );

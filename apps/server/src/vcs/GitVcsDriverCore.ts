@@ -329,14 +329,19 @@ function paginateBranches(input: {
 }
 
 function parseWorktreeBranchPaths(stdout: string): ReadonlyMap<string, string> {
-  const worktreePaths = new Map<string, string>();
+  return new Map(parseWorktreeBranchRecords(stdout));
+}
+
+/** Every branch checkout, in listing order; `git worktree add -f` can check one branch out twice. */
+function parseWorktreeBranchRecords(stdout: string): Array<readonly [string, string]> {
+  const worktreePaths: Array<readonly [string, string]> = [];
   let currentPath: string | null = null;
   let currentBranch: string | null = null;
   let currentPrunable = false;
 
   const flush = () => {
     if (currentPath !== null && currentBranch !== null && !currentPrunable) {
-      worktreePaths.set(currentBranch, currentPath);
+      worktreePaths.push([currentBranch, currentPath]);
     }
     currentPath = null;
     currentBranch = null;
@@ -6582,13 +6587,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd,
   ) =>
     executeWorktreeList("GitVcsDriver.listWorktreeBranches", cwd, []).pipe(
-      Effect.map(
-        ({ stdout }) =>
-          new Map(
-            [...parseWorktreeBranchPaths(stdout)].map(
-              ([branch, worktreePath]) => [branch, path.resolve(cwd, worktreePath)] as const,
-            ),
-          ),
+      Effect.map(({ stdout }) =>
+        parseWorktreeBranchRecords(stdout).map(([branch, worktreePath]) => ({
+          branch,
+          path: path.resolve(cwd, worktreePath),
+        })),
       ),
     );
 

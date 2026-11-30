@@ -37,6 +37,8 @@ export class WorktreeReuseService extends Context.Service<
       readonly project: Pick<Project, "id" | "workspaceRoot">;
       readonly worktreePath: string;
       readonly exclude: ReadonlyArray<ThreadId>;
+      /** A retry of an accepted launch only checks the path still belongs to the project. */
+      readonly replay?: boolean;
     }) => Effect.Effect<void, OrchestratorMcpFailure>;
   }
 >()("t3/mcp/WorktreeReuseService") {}
@@ -73,20 +75,20 @@ const make = Effect.gen(function* () {
         timeoutMs: options.timeoutMs ?? 15_000,
         ...(options.env === undefined ? {} : { env: options.env }),
       })
-      .pipe(
-        Effect.mapError((error) =>
-          failure("orchestration_error", `git ${args[0]} failed: ${error.message}`),
-        ),
-      );
+      .pipe(Effect.catch((cause) => gitFailed(operation, cause)));
+
+  // Git output can quote a remote URL with credentials, so it stays in the server log.
+  const gitFailed = (operation: string, cause: unknown) =>
+    Effect.logWarning("Worktree reuse git command failed", { operation, cause }).pipe(
+      Effect.andThen(Effect.fail(failure("orchestration_error", `git ${operation} failed.`))),
+    );
 
   const succeeded = (operation: string, cwd: string, args: ReadonlyArray<string>) =>
     run(operation, cwd, args).pipe(
       Effect.flatMap((result) =>
         result.exitCode === 0
           ? Effect.succeed(result.stdout.trim())
-          : Effect.fail(
-              failure("orchestration_error", `git ${args[0]} failed: ${result.stderr.trim()}`),
-            ),
+          : gitFailed(operation, result.stderr.trim()),
       ),
     );
 
@@ -101,14 +103,12 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /** The branch checked out at each of the project's worktrees, keyed by real path. */
+  /** Every branch checkout in the project's worktrees, keyed by real path. */
   const worktreeBranches = (workspaceRoot: string) =>
     git.listWorktreeBranches(workspaceRoot).pipe(
-      Effect.mapError((error) =>
-        failure("orchestration_error", `git worktree list failed: ${error.message}`),
-      ),
+      Effect.catch((cause) => gitFailed("worktree list", cause)),
       Effect.flatMap((branches) =>
-        Effect.forEach([...branches], ([branch, path]) =>
+        Effect.forEach(branches, ({ branch, path }) =>
           real(path).pipe(Effect.map((key) => ({ branch, path, key }))),
         ),
       ),
@@ -118,8 +118,8 @@ const make = Effect.gen(function* () {
     function* (workspaceRoot: string, worktreePath: string) {
       const target = yield* real(worktreePath);
       const paths = yield* git.listWorktreePaths(workspaceRoot).pipe(
+        Effect.catch((cause) => gitFailed("worktree list", cause)),
         Effect.flatMap((paths) => Effect.forEach(paths, real)),
-        Effect.orElseSucceed((): ReadonlyArray<string> => []),
       );
       if (!paths.includes(target)) return yield* notInProject;
       return target;
@@ -161,7 +161,7 @@ const make = Effect.gen(function* () {
         state:
           thread.pendingRuntimeRequest !== null
             ? "pending_request"
-            : !threadIdle(thread, now, settings)
+            : !threadIdle(thread, now, settings, thread.workspace?.operationId)
               ? "running"
               : thread.settledOverride === "settled" || thread.archivedAt !== null
                 ? "settled"
@@ -269,31 +269,35 @@ const make = Effect.gen(function* () {
     const fetched = yield* run(
       "fetch",
       cwd,
-      ["fetch", "--quiet", "--no-tags", "--", "origin", refspec],
+      // An empty refmap stops configured fetch mappings from moving any other ref.
+      ["fetch", "--quiet", "--no-tags", "--refmap=", "--", "origin", refspec],
       { timeoutMs: 120_000, env: STATUS_UPSTREAM_REFRESH_ENV },
     );
     if (fetched.exitCode === 0) return true;
     // VcsProcess runs git with LANGUAGE=C, so this line is never translated.
     const missing = `fatal: couldn't find remote ref refs/heads/${branch}`;
     if (fetched.stderr.split(/\r?\n/).includes(missing)) return false;
-    return yield* failure(
-      "orchestration_error",
-      `git fetch origin failed: ${fetched.stderr.trim() || `exit ${fetched.exitCode}`}`,
-    );
+    return yield* gitFailed("fetch origin", fetched.stderr.trim() || `exit ${fetched.exitCode}`);
   });
 
+  /** Counts between the two exact commits it returns, so a later write can name them. */
   const aheadBehind = Effect.fn("WorktreeReuseService.aheadBehind")(function* (
     cwd: string,
     branch: string,
   ) {
-    const counts = yield* succeeded("aheadBehind", cwd, [
+    const local = yield* succeeded("rev-parse", cwd, ["rev-parse", `refs/heads/${branch}`]);
+    const remote = yield* succeeded("rev-parse", cwd, [
+      "rev-parse",
+      `refs/remotes/origin/${branch}`,
+    ]);
+    const counts = yield* succeeded("rev-list", cwd, [
       "rev-list",
       "--left-right",
       "--count",
-      `refs/heads/${branch}...refs/remotes/origin/${branch}`,
+      `${local}...${remote}`,
     ]);
     const [ahead = 0, behind = 0] = counts.split(/\s+/).map(Number);
-    return { ahead, behind };
+    return { ahead, behind, local, remote };
   });
 
   const isDirty = (worktreePath: string) =>
@@ -302,14 +306,23 @@ const make = Effect.gen(function* () {
       "status",
       "--porcelain",
       "--untracked-files=normal",
+      "--ignore-submodules=none",
     ]).pipe(Effect.map((output) => output.length > 0));
 
   /** Refusal order: in use, then dirty. Run again after the fetch, which a thread can outlast. */
   const refuseBusyWorktree = Effect.fn("WorktreeReuseService.refuseBusyWorktree")(function* (
     project: Pick<Project, "id" | "workspaceRoot">,
     worktree: { readonly path: string; readonly key: string },
+    branch: string,
   ) {
     yield* refuseLiveOwner(yield* owners(project, worktree.key, []), worktree.path);
+    // A checkout switched during the fetch would advance the wrong branch.
+    const head = yield* run("symbolic-ref", worktree.path, ["symbolic-ref", "--quiet", "HEAD"]);
+    if (head.stdout.trim() !== `refs/heads/${branch}`)
+      return yield* failure(
+        "worktree_in_use",
+        `${worktree.path} no longer has "${branch}" checked out.`,
+      );
     if (yield* isDirty(worktree.path))
       return yield* failure(
         "worktree_dirty",
@@ -379,15 +392,24 @@ const make = Effect.gen(function* () {
       return yield* failure("invalid_request", `Branch "${branch}" was not found.`);
     if (!(yield* hasOrigin(cwd)))
       return yield* failure("invalid_request", "The project has no origin remote.");
-    const checkedOut = (yield* worktreeBranches(cwd)).find((entry) => entry.branch === branch);
+    const checkouts = (yield* worktreeBranches(cwd)).filter((entry) => entry.branch === branch);
+    // Merging in one checkout would leave the other behind its branch.
+    if (checkouts.length > 1)
+      return yield* failure(
+        "worktree_in_use",
+        `Branch "${branch}" is checked out in ${checkouts.map((entry) => entry.path).join(" and ")}.`,
+      );
+    const checkedOut = checkouts[0];
     // Refusal order: in use, dirty, diverged, ahead.
-    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut);
+    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut, branch);
     if (!(yield* fetchBranch(cwd, branch)))
       return yield* failure(
         "worktree_ahead",
         `origin has no branch "${branch}", so its local commits exist only here.`,
       );
-    const { ahead, behind } = yield* aheadBehind(cwd, branch);
+    // The fetch can outlast a thread starting in the checkout.
+    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut, branch);
+    const { ahead, behind, local, remote } = yield* aheadBehind(cwd, branch);
     if (ahead > 0 && behind > 0)
       return yield* failure(
         "worktree_diverged",
@@ -398,23 +420,27 @@ const make = Effect.gen(function* () {
         "worktree_ahead",
         `Branch "${branch}" has ${ahead} commit(s) that origin/${branch} lacks.`,
       );
-    const previousCommit = yield* succeeded("revParse", cwd, ["rev-parse", `refs/heads/${branch}`]);
-    const commit = yield* succeeded("revParse", cwd, [
-      "rev-parse",
-      `refs/remotes/origin/${branch}`,
-    ]);
     const result = {
       projectId: target.project.id,
       branch,
       worktreePath: checkedOut?.path ?? null,
-      previousCommit,
-      commit,
+      previousCommit: local,
+      commit: remote,
       updated: behind > 0,
     };
     if (behind === 0) return result;
     if (checkedOut !== undefined) {
-      yield* refuseBusyWorktree(target.project, checkedOut);
-      yield* succeeded("merge", checkedOut.path, ["merge", "--ff-only", "--no-edit", commit]);
+      const head = yield* succeeded("rev-parse", checkedOut.path, ["rev-parse", "HEAD"]);
+      if (head !== local)
+        return yield* failure("worktree_in_use", `Branch "${branch}" moved while it was checked.`);
+      // Ignored files are invisible to the dirty check, so the merge must not overwrite them.
+      yield* succeeded("merge", checkedOut.path, [
+        "merge",
+        "--ff-only",
+        "--no-overwrite-ignore",
+        "--no-edit",
+        remote,
+      ]);
       yield* announceMove(cwd, checkedOut.path);
       return result;
     }
@@ -425,14 +451,14 @@ const make = Effect.gen(function* () {
         "worktree_in_use",
         `${nowCheckedOut.path} now has "${branch}" checked out.`,
       );
-    // The old value makes the update fail if the branch moved since it was read.
-    yield* succeeded("updateRef", cwd, [
+    // The old value is the commit the counts were taken from; a branch that moved since fails.
+    yield* succeeded("update-ref", cwd, [
       "update-ref",
       "-m",
       `t3: fast-forward to origin/${branch}`,
       `refs/heads/${branch}`,
-      commit,
-      previousCommit,
+      remote,
+      local,
     ]);
     yield* announceMove(cwd, null);
     return result;
@@ -440,8 +466,9 @@ const make = Effect.gen(function* () {
 
   const assertBindable: WorktreeReuseService["Service"]["assertBindable"] = Effect.fn(
     "WorktreeReuseService.assertBindable",
-  )(function* ({ project, worktreePath, exclude }) {
+  )(function* ({ project, worktreePath, exclude, replay }) {
     const key = yield* requireProjectWorktree(project.workspaceRoot, worktreePath);
+    if (replay === true) return;
     yield* refuseLiveOwner(yield* owners(project, key, exclude), worktreePath);
   });
 
