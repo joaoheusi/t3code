@@ -7,17 +7,26 @@ import * as Effect from "effect/Effect";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as WorktreeMcpService from "../../WorktreeMcpService.ts";
+import * as WorktreeReuseService from "../../WorktreeReuseService.ts";
 import { WorktreeToolkit } from "./tools.ts";
+
+const requireWorktreeCapability = McpInvocationContext.McpInvocationContext.pipe(
+  Effect.flatMap((context) =>
+    context.capabilities.has("worktree")
+      ? Effect.void
+      : Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "This credential cannot inspect worktrees.",
+          }),
+        ),
+  ),
+);
 
 const handlers = {
   t3_worktree_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const context = yield* McpInvocationContext.McpInvocationContext;
-      if (!context.capabilities.has("worktree"))
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "This credential cannot inspect worktrees.",
-        });
+      yield* requireWorktreeCapability;
       const { threadId, ...refs } = input;
       const {
         projection: { thread },
@@ -52,6 +61,18 @@ const handlers = {
       const service = yield* WorktreeMcpService.WorktreeMcpService;
       return yield* service.status(scope);
     }),
+  ),
+  t3_worktree_state: McpToolAccess.reads((input) =>
+    requireWorktreeCapability.pipe(
+      Effect.andThen(WorktreeReuseService.WorktreeReuseService),
+      Effect.flatMap((reuse) => reuse.state(input)),
+    ),
+  ),
+  t3_worktree_fast_forward: McpToolAccess.writesEnvironment((input) =>
+    requireWorktreeCapability.pipe(
+      Effect.andThen(WorktreeReuseService.WorktreeReuseService),
+      Effect.flatMap((reuse) => reuse.fastForward(input)),
+    ),
   ),
 } satisfies McpToolAccess.Handlers<typeof WorktreeToolkit.tools>;
 

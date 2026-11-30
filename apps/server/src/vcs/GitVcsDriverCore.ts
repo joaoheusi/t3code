@@ -6577,6 +6577,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+  const listWorktreeBranches: GitVcsDriver.GitVcsDriver["Service"]["listWorktreeBranches"] = (
+    cwd,
+  ) =>
+    executeWorktreeList("GitVcsDriver.listWorktreeBranches", cwd, []).pipe(
+      Effect.map(
+        ({ stdout }) =>
+          new Map(
+            [...parseWorktreeBranchPaths(stdout)].map(
+              ([branch, worktreePath]) => [branch, path.resolve(cwd, worktreePath)] as const,
+            ),
+          ),
+      ),
+    );
+
   const withListRefsInvalidation = <A, E>(
     cwd: string,
     effect: Effect.Effect<A, E>,
@@ -6729,5 +6743,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }),
     listLocalBranchNames,
     listWorktreePaths,
+    listWorktreeBranches,
   });
 });

@@ -759,6 +759,12 @@ const ThreadLaunchWorktreeStrategy = Schema.Struct({
   baseRef: TrimmedNonEmptyString,
   branch: Schema.optional(TrimmedNonEmptyString),
   startFromOrigin: Schema.optional(Schema.Boolean),
+  useExistingBranch: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Check out the existing local `branch` as it is; `baseRef` is ignored. Refused if another worktree holds it.",
+    }),
+  ),
 });
 
 /** What an agent's launch tool offers; its schema counts against the agent context budget. */

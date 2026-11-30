@@ -470,6 +470,10 @@ export class GitVcsDriver extends Context.Service<
       readonly cwd: string;
     }) => Effect.Effect<void, GitCommandError>;
     readonly listWorktreePaths: (cwd: string) => Effect.Effect<string[], GitCommandError>;
+    /** Each checked-out branch and the absolute path of its worktree. */
+    readonly listWorktreeBranches: (
+      cwd: string,
+    ) => Effect.Effect<ReadonlyMap<string, string>, GitCommandError>;
     readonly deleteLocalBranch: (
       input: GitDeleteLocalBranchInput,
     ) => Effect.Effect<void, GitCommandError>;

@@ -179,7 +179,8 @@ export function storageCleanupThreadIdle(
   return thread.worktreePath !== null && threadIdle(thread, now, settings, workspaceOperationId);
 }
 
-function threadIdle(
+/** No run, request, queued turn or held work: the thread is doing nothing in its checkout. */
+export function threadIdle(
   thread: OrchestrationV2ThreadShell,
   now: number,
   settings: LimitRecoverySettings,

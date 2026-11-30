@@ -81,6 +81,8 @@ export type ThreadLaunchWorkspaceStrategy =
       readonly baseRef: string;
       readonly branch?: string | undefined;
       readonly startFromOrigin?: boolean | undefined;
+      /** Check out the existing local `branch` instead of creating one from `baseRef`. */
+      readonly useExistingBranch?: boolean | undefined;
       readonly repositories?: ReadonlyArray<string> | undefined;
     };
 
@@ -198,6 +200,32 @@ export class ThreadLaunchBranchExistsError extends Schema.TaggedError<ThreadLaun
   }
 }
 
+export class ThreadLaunchBranchNotFoundError extends Schema.TaggedError<ThreadLaunchBranchNotFoundError>()(
+  "ThreadLaunchBranchNotFoundError",
+  {
+    projectId: ProjectId,
+    projectTitle: Schema.String,
+    branch: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Branch "${this.branch}" does not exist in project "${this.projectTitle}".`;
+  }
+}
+
+export class ThreadLaunchBranchInUseError extends Schema.TaggedError<ThreadLaunchBranchInUseError>()(
+  "ThreadLaunchBranchInUseError",
+  {
+    projectId: ProjectId,
+    branch: Schema.String,
+    worktreePath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Branch "${this.branch}" is already checked out at ${this.worktreePath}.`;
+  }
+}
+
 export class ThreadLaunchBranchConflictError extends Schema.TaggedError<ThreadLaunchBranchConflictError>()(
   "ThreadLaunchBranchConflictError",
   {
@@ -250,6 +278,8 @@ export class ThreadLaunchService extends Context.Service<
       | ThreadLaunchBaseRefError
       | ThreadLaunchBranchExistsError
       | ThreadLaunchBranchConflictError
+      | ThreadLaunchBranchNotFoundError
+      | ThreadLaunchBranchInUseError
       | ThreadLaunchNotRepositoryError
     >;
     /** True only when the project's folder is known not to be a Git repository. */
@@ -414,6 +444,37 @@ const make = Effect.gen(function* () {
     if (project === undefined) return;
     const cwd = project.workspaceRoot;
     const { baseRef, branch } = strategy;
+    if (strategy.useExistingBranch === true) {
+      if ((yield* git.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => undefined))) === null)
+        return yield* new ThreadLaunchNotRepositoryError({
+          projectId: project.id,
+          projectTitle: project.title,
+          workspaceRoot: cwd,
+        });
+      const [localBranches, checkedOut] = yield* Effect.all(
+        [
+          git.listLocalBranchNames(cwd).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => [])),
+          git
+            .listWorktreeBranches(cwd)
+            .pipe(Effect.orElseSucceed((): ReadonlyMap<string, string> => new Map())),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (branch === undefined || !localBranches.includes(branch))
+        return yield* new ThreadLaunchBranchNotFoundError({
+          projectId: project.id,
+          projectTitle: project.title,
+          branch: branch ?? "",
+        });
+      const holder = checkedOut.get(branch);
+      if (holder !== undefined)
+        return yield* new ThreadLaunchBranchInUseError({
+          projectId: project.id,
+          branch,
+          worktreePath: holder,
+        });
+      return;
+    }
     // Errors keep their order below: missing repository, then base ref, then branch exists or conflicts.
     const [repositoryRoot, hasBaseCommit, localBranches] = yield* Effect.all(
       [
@@ -781,10 +842,19 @@ const make = Effect.gen(function* () {
         branch = null;
       } else if (input.workspaceStrategy.type === "worktree") {
         const requestedBaseRef = input.workspaceStrategy.baseRef;
+        // Checks out the branch as it is: no base, no new branch, so a cancel keeps the branch.
+        const existingBranch =
+          input.workspaceStrategy.useExistingBranch === true ? requestedBranch : undefined;
+        if (input.workspaceStrategy.useExistingBranch === true && existingBranch === undefined)
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )("useExistingBranch needs the branch to check out.");
         let startRef = requestedBaseRef;
         let baseRefName = requestedBaseRef;
         const remote =
-          input.workspaceStrategy.startFromOrigin === true
+          existingBranch === undefined && input.workspaceStrategy.startFromOrigin === true
             ? yield* git
                 .resolveWorktreeBaseRemote({
                   cwd: project.workspaceRoot,
@@ -813,6 +883,7 @@ const make = Effect.gen(function* () {
         // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
         // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
         const recordedBaseResolves =
+          existingBranch !== undefined ||
           fetchedBase ||
           startRef.startsWith(":") ||
           (yield* git
@@ -840,7 +911,11 @@ const make = Effect.gen(function* () {
             }));
           }
         }
-        if (branch !== null && (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))) {
+        if (
+          existingBranch === undefined &&
+          branch !== null &&
+          (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        ) {
           const parts = branch.split("/");
           for (let depth = 1; depth < parts.length; depth++) {
             if (
@@ -862,19 +937,21 @@ const make = Effect.gen(function* () {
         let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
         const worktree = yield* git
           .createWorktree(
-            {
-              cwd: project.workspaceRoot,
-              refName: startRef,
-              newRefName: branch!,
-              baseRefName,
-              path: null,
-            },
+            existingBranch === undefined
+              ? {
+                  cwd: project.workspaceRoot,
+                  refName: startRef,
+                  newRefName: branch!,
+                  baseRefName,
+                  path: null,
+                }
+              : { cwd: project.workspaceRoot, refName: existingBranch, path: null },
             {
               progress: {
                 onWorktreeClaimed: (path) =>
                   Effect.sync(() => {
                     createdWorktreePath = path;
-                    createdBranch = branch;
+                    if (existingBranch === undefined) createdBranch = branch;
                   }),
                 onCheckoutProgress: (progress) =>
                   setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
@@ -936,7 +1013,7 @@ const make = Effect.gen(function* () {
         worktreePath = worktree.worktree.path;
         branch = worktree.worktree.refName;
         createdWorktreePath = worktreePath;
-        createdBranch = branch;
+        if (existingBranch === undefined) createdBranch = branch;
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -969,6 +1046,10 @@ const make = Effect.gen(function* () {
         worktreePath !== null &&
         branch !== null &&
         initialMessage !== undefined &&
+        !(
+          input.workspaceStrategy.type === "worktree" &&
+          input.workspaceStrategy.useExistingBranch === true
+        ) &&
         (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
       ) {
         const oldBranch = branch;

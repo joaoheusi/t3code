@@ -1,0 +1,430 @@
+import {
+  OrchestratorMcpFailure,
+  type Project,
+  type ProjectId,
+  type ThreadId,
+  type WorktreeMcpFastForwardResult,
+  type WorktreeMcpOwner,
+  type WorktreeMcpStateResult,
+  type WorktreeMcpTarget,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { threadIdle } from "../storageCleanup.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+
+/** Reuses a branch's existing work on this host: who holds its worktree, and fast-forwards that never discard anything. */
+export class WorktreeReuseService extends Context.Service<
+  WorktreeReuseService,
+  {
+    readonly state: (
+      input: WorktreeMcpTarget,
+    ) => Effect.Effect<WorktreeMcpStateResult, OrchestratorMcpFailure>;
+    readonly fastForward: (
+      input: WorktreeMcpTarget,
+    ) => Effect.Effect<WorktreeMcpFastForwardResult, OrchestratorMcpFailure>;
+    /** Refuses a path that is not one of the project's worktrees, or that a live thread outside `exclude` uses. */
+    readonly assertBindable: (input: {
+      readonly project: Pick<Project, "id" | "workspaceRoot">;
+      readonly worktreePath: string;
+      readonly exclude: ReadonlyArray<ThreadId>;
+    }) => Effect.Effect<void, OrchestratorMcpFailure>;
+  }
+>()("t3/mcp/WorktreeReuseService") {}
+
+const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
+  new OrchestratorMcpFailure({ code, message });
+
+const notInProject = failure(
+  "invalid_request",
+  "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
+);
+
+const make = Effect.gen(function* () {
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const projects = yield* ProjectService.ProjectService;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+
+  const real = (path: string) => fileSystem.realPath(path).pipe(Effect.orElseSucceed(() => path));
+
+  const run = (operation: string, cwd: string, args: ReadonlyArray<string>, timeoutMs = 15_000) =>
+    git
+      .execute({
+        operation: `WorktreeReuse.${operation}`,
+        cwd,
+        args,
+        allowNonZeroExit: true,
+        timeoutMs,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          failure("orchestration_error", `git ${args[0]} failed: ${error.message}`),
+        ),
+      );
+
+  const succeeded = (operation: string, cwd: string, args: ReadonlyArray<string>) =>
+    run(operation, cwd, args).pipe(
+      Effect.flatMap((result) =>
+        result.exitCode === 0
+          ? Effect.succeed(result.stdout.trim())
+          : Effect.fail(
+              failure("orchestration_error", `git ${args[0]} failed: ${result.stderr.trim()}`),
+            ),
+      ),
+    );
+
+  const loadProject = (projectId: ProjectId) =>
+    projects.getById(projectId).pipe(
+      Effect.mapError(() => failure("orchestration_error", "The project could not be read.")),
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.fail(failure("invalid_request", "The project was not found.")),
+          onSome: Effect.succeed,
+        }),
+      ),
+    );
+
+  /** The branch checked out at each of the project's worktrees, keyed by real path. */
+  const worktreeBranches = (workspaceRoot: string) =>
+    git.listWorktreeBranches(workspaceRoot).pipe(
+      Effect.mapError((error) =>
+        failure("orchestration_error", `git worktree list failed: ${error.message}`),
+      ),
+      Effect.flatMap((branches) =>
+        Effect.forEach([...branches], ([branch, path]) =>
+          real(path).pipe(Effect.map((key) => ({ branch, path, key }))),
+        ),
+      ),
+    );
+
+  const requireProjectWorktree = Effect.fn("WorktreeReuseService.requireProjectWorktree")(
+    function* (workspaceRoot: string, worktreePath: string) {
+      const target = yield* real(worktreePath);
+      const paths = yield* git.listWorktreePaths(workspaceRoot).pipe(
+        Effect.flatMap((paths) => Effect.forEach(paths, real)),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+      if (!paths.includes(target)) return yield* notInProject;
+      return target;
+    },
+  );
+
+  /** Every thread working in the checkout; a project-folder thread records no path and works in the root. */
+  const owners = Effect.fn("WorktreeReuseService.owners")(function* (
+    project: Pick<Project, "id" | "workspaceRoot">,
+    worktreeKey: string,
+    exclude: ReadonlyArray<ThreadId>,
+  ) {
+    const [snapshot, settings, now] = yield* Effect.all(
+      [
+        threads.getShellSnapshot({ projectId: project.id }),
+        serverSettings.getSettings,
+        Clock.currentTimeMillis,
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(
+      Effect.mapError(() =>
+        failure("orchestration_error", "The threads using this worktree could not be read."),
+      ),
+    );
+    const keys = new Map<string, string>();
+    const keyOf = (path: string) => {
+      const known = keys.get(path);
+      return known === undefined
+        ? real(path).pipe(Effect.tap((key) => Effect.sync(() => keys.set(path, key))))
+        : Effect.succeed(known);
+    };
+    const found: Array<WorktreeMcpOwner> = [];
+    for (const thread of [...snapshot.threads, ...snapshot.archivedThreads]) {
+      if (exclude.includes(thread.id)) continue;
+      if ((yield* keyOf(thread.worktreePath ?? project.workspaceRoot)) !== worktreeKey) continue;
+      found.push({
+        threadId: thread.id,
+        title: thread.title,
+        state:
+          thread.pendingRuntimeRequest !== null
+            ? "pending_request"
+            : !threadIdle(thread, now, settings)
+              ? "running"
+              : thread.settledOverride === "settled" || thread.archivedAt !== null
+                ? "settled"
+                : "idle",
+      });
+    }
+    return found;
+  });
+
+  const refuseLiveOwner = (found: ReadonlyArray<WorktreeMcpOwner>, worktreePath: string) => {
+    const live = found.filter((owner) => owner.state !== "settled");
+    return live.length === 0
+      ? Effect.void
+      : Effect.fail(
+          failure(
+            "worktree_in_use",
+            `${worktreePath} is used by ${live
+              .map((owner) => `thread "${owner.title}" (${owner.threadId}, ${owner.state})`)
+              .join(", ")}. Settle the thread first.`,
+          ),
+        );
+  };
+
+  const resolveTarget = Effect.fn("WorktreeReuseService.resolveTarget")(function* (
+    input: WorktreeMcpTarget,
+  ) {
+    if (input.worktreePath === undefined) {
+      if (input.projectId === undefined || input.branch === undefined)
+        return yield* failure("invalid_request", "Pass worktreePath, or projectId with branch.");
+      const project = yield* loadProject(input.projectId);
+      return { project, branch: input.branch as string | null, worktreePath: null };
+    }
+    const worktreePath = input.worktreePath;
+    let project: Project | undefined;
+    if (input.projectId !== undefined) {
+      project = yield* loadProject(input.projectId);
+    } else {
+      // Any worktree lists them all, so one of them is the registered project root.
+      const listed = yield* git
+        .listWorktreePaths(worktreePath)
+        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+      for (const candidate of listed) {
+        const match = yield* projects
+          .getByWorkspaceRoot(candidate)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(match)) {
+          project = match.value;
+          break;
+        }
+      }
+      if (project === undefined)
+        return yield* failure(
+          "invalid_request",
+          "worktreePath is not a worktree of a registered project.",
+        );
+    }
+    const key = yield* requireProjectWorktree(project.workspaceRoot, worktreePath);
+    const checkedOut = (yield* worktreeBranches(project.workspaceRoot)).find(
+      (entry) => entry.key === key,
+    );
+    const branch = checkedOut?.branch ?? null;
+    if (input.branch !== undefined && input.branch !== branch)
+      return yield* failure(
+        "invalid_request",
+        `${worktreePath} has ${branch === null ? "no branch" : `branch "${branch}"`} checked out, not "${input.branch}".`,
+      );
+    return { project, branch, worktreePath: checkedOut?.path ?? worktreePath };
+  });
+
+  const requireRepositoryBranch = Effect.fn("WorktreeReuseService.requireRepositoryBranch")(
+    function* (workspaceRoot: string, branch: string) {
+      const inside = yield* run("isRepository", workspaceRoot, [
+        "rev-parse",
+        "--is-inside-work-tree",
+      ]);
+      if (inside.exitCode !== 0)
+        return yield* failure("invalid_request", "The project is not a Git repository.");
+      // Also keeps the name out of the fetch refspec when it is not a branch name.
+      const valid = yield* run("checkBranchName", workspaceRoot, [
+        "check-ref-format",
+        "--branch",
+        branch,
+      ]);
+      if (valid.exitCode !== 0 || branch.startsWith("-"))
+        return yield* failure("invalid_request", `"${branch}" is not a valid branch name.`);
+    },
+  );
+
+  const hasRef = (cwd: string, ref: string) =>
+    run("hasRef", cwd, ["show-ref", "--verify", "--quiet", ref]).pipe(
+      Effect.map((result) => result.exitCode === 0),
+    );
+
+  const hasOrigin = (cwd: string) =>
+    run("hasOrigin", cwd, ["remote", "get-url", "origin"]).pipe(
+      Effect.map((result) => result.exitCode === 0),
+    );
+
+  /** True when origin has the branch; its remote-tracking ref is then current. */
+  const fetchBranch = Effect.fn("WorktreeReuseService.fetchBranch")(function* (
+    cwd: string,
+    branch: string,
+  ) {
+    const fetched = yield* run(
+      "fetch",
+      cwd,
+      ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+      120_000,
+    );
+    if (fetched.exitCode === 0) return true;
+    if (/couldn't find remote ref/i.test(fetched.stderr)) return false;
+    return yield* failure(
+      "orchestration_error",
+      `git fetch origin failed: ${fetched.stderr.trim() || `exit ${fetched.exitCode}`}`,
+    );
+  });
+
+  const aheadBehind = Effect.fn("WorktreeReuseService.aheadBehind")(function* (
+    cwd: string,
+    branch: string,
+  ) {
+    const counts = yield* succeeded("aheadBehind", cwd, [
+      "rev-list",
+      "--left-right",
+      "--count",
+      `refs/heads/${branch}...refs/remotes/origin/${branch}`,
+    ]);
+    const [ahead = 0, behind = 0] = counts.split(/\s+/).map(Number);
+    return { ahead, behind };
+  });
+
+  const isDirty = (worktreePath: string) =>
+    succeeded("status", worktreePath, [
+      "--no-optional-locks",
+      "status",
+      "--porcelain",
+      "--untracked-files=normal",
+    ]).pipe(Effect.map((output) => output.length > 0));
+
+  const state: WorktreeReuseService["Service"]["state"] = Effect.fn("WorktreeReuseService.state")(
+    function* (input) {
+      const target = yield* resolveTarget(input);
+      const cwd = target.project.workspaceRoot;
+      const describe = Effect.fn("WorktreeReuseService.describeWorktree")(function* (path: string) {
+        return {
+          path,
+          dirty: yield* isDirty(path),
+          owners: yield* owners(target.project, yield* real(path), []),
+        };
+      });
+      if (target.branch === null)
+        return {
+          projectId: target.project.id,
+          branch: null,
+          localBranchExists: false,
+          remoteBranchExists: false,
+          ahead: null,
+          behind: null,
+          worktrees: target.worktreePath === null ? [] : [yield* describe(target.worktreePath)],
+        };
+      const branch = target.branch;
+      yield* requireRepositoryBranch(cwd, branch);
+      const localBranchExists = yield* hasRef(cwd, `refs/heads/${branch}`);
+      const remoteBranchExists = (yield* hasOrigin(cwd)) && (yield* fetchBranch(cwd, branch));
+      if (!localBranchExists && !remoteBranchExists)
+        return yield* failure("invalid_request", `Branch "${branch}" was not found.`);
+      const counts =
+        localBranchExists && remoteBranchExists ? yield* aheadBehind(cwd, branch) : null;
+      const checkedOut = (yield* worktreeBranches(cwd)).filter((entry) => entry.branch === branch);
+      return {
+        projectId: target.project.id,
+        branch,
+        localBranchExists,
+        remoteBranchExists,
+        ahead: counts?.ahead ?? null,
+        behind: counts?.behind ?? null,
+        worktrees: yield* Effect.forEach(checkedOut, (entry) => describe(entry.path)),
+      };
+    },
+  );
+
+  const fastForward: WorktreeReuseService["Service"]["fastForward"] = Effect.fn(
+    "WorktreeReuseService.fastForward",
+  )(function* (input) {
+    const target = yield* resolveTarget(input);
+    const cwd = target.project.workspaceRoot;
+    if (target.branch === null)
+      return yield* failure("invalid_request", `${target.worktreePath} has no branch checked out.`);
+    const branch = target.branch;
+    yield* requireRepositoryBranch(cwd, branch);
+    if (!(yield* hasRef(cwd, `refs/heads/${branch}`)))
+      return yield* failure("invalid_request", `Branch "${branch}" was not found.`);
+    if (!(yield* hasOrigin(cwd)))
+      return yield* failure("invalid_request", "The project has no origin remote.");
+    const checkedOut = (yield* worktreeBranches(cwd)).find((entry) => entry.branch === branch);
+    // Refusal order: in use, dirty, diverged, ahead.
+    if (checkedOut !== undefined) {
+      yield* refuseLiveOwner(yield* owners(target.project, checkedOut.key, []), checkedOut.path);
+      if (yield* isDirty(checkedOut.path))
+        return yield* failure(
+          "worktree_dirty",
+          `${checkedOut.path} has uncommitted or untracked changes.`,
+        );
+    }
+    if (!(yield* fetchBranch(cwd, branch)))
+      return yield* failure(
+        "worktree_ahead",
+        `origin has no branch "${branch}", so its local commits exist only here.`,
+      );
+    const { ahead, behind } = yield* aheadBehind(cwd, branch);
+    if (ahead > 0 && behind > 0)
+      return yield* failure(
+        "worktree_diverged",
+        `Branch "${branch}" has ${ahead} local and ${behind} origin commits the other lacks.`,
+      );
+    if (ahead > 0)
+      return yield* failure(
+        "worktree_ahead",
+        `Branch "${branch}" has ${ahead} commit(s) that origin/${branch} lacks.`,
+      );
+    const previousCommit = yield* succeeded("revParse", cwd, ["rev-parse", `refs/heads/${branch}`]);
+    const commit = yield* succeeded("revParse", cwd, [
+      "rev-parse",
+      `refs/remotes/origin/${branch}`,
+    ]);
+    const result = {
+      projectId: target.project.id,
+      branch,
+      worktreePath: checkedOut?.path ?? null,
+      previousCommit,
+      commit,
+      updated: behind > 0,
+    };
+    if (behind === 0) return result;
+    if (checkedOut !== undefined) {
+      yield* succeeded("merge", checkedOut.path, [
+        "merge",
+        "--ff-only",
+        "--no-edit",
+        `refs/remotes/origin/${branch}`,
+      ]);
+      return result;
+    }
+    // Moving a branch under a checkout would leave its files behind the ref.
+    const nowCheckedOut = (yield* worktreeBranches(cwd)).find((entry) => entry.branch === branch);
+    if (nowCheckedOut !== undefined)
+      return yield* failure(
+        "worktree_in_use",
+        `${nowCheckedOut.path} now has "${branch}" checked out.`,
+      );
+    // The old value makes the update fail if the branch moved since it was read.
+    yield* succeeded("updateRef", cwd, [
+      "update-ref",
+      "-m",
+      `t3: fast-forward to origin/${branch}`,
+      `refs/heads/${branch}`,
+      commit,
+      previousCommit,
+    ]);
+    return result;
+  });
+
+  const assertBindable: WorktreeReuseService["Service"]["assertBindable"] = Effect.fn(
+    "WorktreeReuseService.assertBindable",
+  )(function* ({ project, worktreePath, exclude }) {
+    const key = yield* requireProjectWorktree(project.workspaceRoot, worktreePath);
+    yield* refuseLiveOwner(yield* owners(project, key, exclude), worktreePath);
+  });
+
+  return WorktreeReuseService.of({ state, fastForward, assertBindable });
+});
+
+export const layer = Layer.effect(WorktreeReuseService, make);
