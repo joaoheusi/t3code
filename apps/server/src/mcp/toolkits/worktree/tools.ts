@@ -7,6 +7,9 @@ import {
   WorktreeMcpHandoffInput,
   WorktreeMcpHandoffResult,
   WorktreeMcpStatusResult,
+  WorktreeMcpFastForwardResult,
+  WorktreeMcpStateResult,
+  WorktreeMcpTarget,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -16,6 +19,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as WorktreeMcpService from "../../WorktreeMcpService.ts";
+import * as WorktreeReuseService from "../../WorktreeReuseService.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -84,8 +88,49 @@ const WorktreeListTool = Tool.make("t3_worktree_list", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const reuseParameters = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  ...WorktreeMcpTarget.fields,
+});
+const reuseDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  WorktreeReuseService.WorktreeReuseService,
+];
+
+const WorktreeStateTool = Tool.make("t3_worktree_state", {
+  description:
+    "Fetch origin, then report a branch's worktrees on this host: dirty, ahead/behind `origin/<branch>`, and the threads using each. Pass `worktreePath`, or `projectId` with `branch`. Empty `worktrees` with `localBranchExists`: the branch has no worktree.",
+  parameters: reuseParameters,
+  success: WorktreeMcpStateResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: reuseDependencies,
+})
+  .annotate(Tool.Title, "Get branch worktree state")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, true);
+
+const WorktreeFastForwardTool = Tool.make("t3_worktree_fast_forward", {
+  description:
+    "Fast-forward a branch, in its worktree or as a bare ref, to `origin/<branch>`. Never resets, stashes or forces. Refuses a dirty, ahead or diverged branch, or a worktree an unsettled thread uses. Same target as `t3_worktree_state`.",
+  parameters: reuseParameters,
+  success: WorktreeMcpFastForwardResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: reuseDependencies,
+})
+  .annotate(Tool.Title, "Fast-forward branch to origin")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true);
+
 export const WorktreeToolkit = Toolkit.make(
   WorktreeHandoffTool,
   WorktreeStatusTool,
   WorktreeListTool,
+  WorktreeStateTool,
+  WorktreeFastForwardTool,
 );

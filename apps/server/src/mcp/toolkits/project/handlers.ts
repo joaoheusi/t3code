@@ -26,6 +26,7 @@ import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import * as WorktreeReuseService from "../../WorktreeReuseService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
@@ -59,17 +60,18 @@ function projectFailure(error: Project.ProjectServiceError) {
 }
 
 function worktreeCheckHint(
-  error:
-    | ThreadLaunch.ThreadLaunchBaseRefError
-    | ThreadLaunch.ThreadLaunchBranchExistsError
-    | ThreadLaunch.ThreadLaunchBranchConflictError
-    | ThreadLaunch.ThreadLaunchNotRepositoryError,
+  error: Exclude<
+    Effect.Error<ReturnType<ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"]>>,
+    ThreadLaunch.ThreadLaunchBranchInUseError
+  >,
   strategy: { readonly startFromOrigin?: boolean | undefined },
 ) {
   if (error._tag === "ThreadLaunchNotRepositoryError")
     return `Use workspaceStrategy: {type: "root"}, or pass the projectId of a Git repository.`;
   if (error._tag === "ThreadLaunchBranchExistsError")
     return "Pass a branch name that does not exist yet, or omit branch to get a generated name.";
+  if (error._tag === "ThreadLaunchBranchNotFoundError")
+    return "useExistingBranch needs a local branch; t3_worktree_state shows it.";
   if (error._tag === "ThreadLaunchBranchConflictError") {
     const sibling = error.branch.replaceAll("/", "-");
     return `Use a name that does not nest under or contain an existing branch${
@@ -82,26 +84,6 @@ function worktreeCheckHint(
       : ", or set startFromOrigin:true if it exists only on a remote."
   }`;
 }
-
-/** Require project worktrees so launches cannot target arbitrary host directories. */
-const assertProjectWorktree = Effect.fn("mcp.assertProjectWorktree")(function* (
-  workspaceRoot: string,
-  worktreePath: string,
-) {
-  const git = yield* GitVcsDriver.GitVcsDriver;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const real = (path: string) => fileSystem.realPath(path).pipe(Effect.orElseSucceed(() => path));
-  const worktrees = yield* git.listWorktreePaths(workspaceRoot).pipe(
-    Effect.flatMap((paths) => Effect.forEach(paths, real)),
-    Effect.orElseSucceed((): ReadonlyArray<string> => []),
-  );
-  if (!worktrees.includes(yield* real(worktreePath)))
-    return yield* new OrchestratorMcpFailure({
-      code: "invalid_request",
-      message:
-        "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
-    });
-});
 
 /** The composer falls back to the project's t3.json when no setting picks the mode. */
 const projectFileThreadEnvMode = Effect.fn("mcp.projectFileThreadEnvMode")(function* (
@@ -303,8 +285,30 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   }),
                 ),
               );
-        if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree")
-          yield* assertProjectWorktree(project.workspaceRoot, input.workspaceStrategy.worktreePath);
+        // Only a settled thread lets a launch take its checkout; this launch's own thread is a replay.
+        const existingWorktree =
+          input.workspaceStrategy?.type === "existing_worktree" ? input.workspaceStrategy : null;
+        if (project !== undefined && existingWorktree !== null)
+          yield* WorktreeReuseService.WorktreeReuseService.pipe(
+            Effect.flatMap((reuse) =>
+              reuse.assertBindable({
+                project,
+                worktreePath: existingWorktree.worktreePath,
+                // The caller shares its own worktree on purpose, as `existing_worktree` advertises.
+                exclude: caller === undefined ? [threadId] : [threadId, caller.id],
+                replay: replaying,
+              }),
+            ),
+          );
+        if (
+          input.workspaceStrategy?.type === "worktree" &&
+          input.workspaceStrategy.useExistingBranch === true &&
+          input.workspaceStrategy.branch === undefined
+        )
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "useExistingBranch needs branch, the local branch to check out.",
+          });
         if (!replaying && input.modelSelection !== undefined) {
           const { instanceId, model } = input.modelSelection;
           const registry = yield* ProviderRegistry.ProviderRegistry;
@@ -378,12 +382,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             Effect.flatMap((launches) =>
               launches.checkWorktreeBase({ projectId, workspaceStrategy: strategy }),
             ),
-            Effect.mapError(
-              (error) =>
-                new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message: `${error.message} No thread was created. ${worktreeCheckHint(error, strategy)}`,
-                }),
+            Effect.mapError((error) =>
+              error._tag === "ThreadLaunchBranchInUseError"
+                ? new OrchestratorMcpFailure({
+                    code: "worktree_in_use",
+                    message: `${error.message} No thread was created. Bind it with workspaceStrategy: {type: "existing_worktree", worktreePath}.`,
+                  })
+                : new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: `${error.message} No thread was created. ${worktreeCheckHint(error, strategy)}`,
+                  }),
             ),
           );
         // A caller outside a thread has nothing to inherit, so it starts with the

@@ -3164,6 +3164,56 @@ it.effect("cancels tracked setup before provider work is released", () =>
   }),
 );
 
+it.effect("checks out an existing branch as it is and keeps the branch when cancelled", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    // A temporary-looking name proves the launch does not rename the reused branch.
+    const branch = "t3code/0b5e7a1c";
+    const fetchWorktreeBaseCommit = vi.fn(() =>
+      Effect.succeed({ commitSha: "remote-main-sha", remoteRefName: "origin/main" }),
+    );
+    const harness = makeHarness({
+      fetchWorktreeBaseCommit,
+      createWorktree: (input) =>
+        Effect.succeed({
+          worktree: { path: "/repo-worktrees/existing", refName: input.refName, headSha: "abc" },
+        } as never),
+      runSetup: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launched = yield* launches.launch(
+        launchInput({
+          command: "launch:existing-branch",
+          thread: "thread:existing-branch",
+          message: "Continue",
+          workspace: {
+            type: "worktree",
+            baseRef: "main",
+            branch,
+            startFromOrigin: true,
+            useExistingBranch: true,
+          },
+        }),
+      );
+      yield* Deferred.await(entered);
+      assert.deepEqual(harness.createWorktree.mock.calls[0]?.[0], {
+        cwd: "/repo",
+        refName: branch,
+        path: null,
+      });
+      assert.equal((yield* threads.getThreadProjection(launched.threadId)).thread.branch, branch);
+      assert.isTrue(yield* tracker.cancel(launched.threadId));
+      assert.equal(harness.removeWorktree.mock.calls[0]?.[0].path, "/repo-worktrees/existing");
+      assert.isEmpty(harness.deleteLocalBranch.mock.calls);
+      assert.isEmpty(harness.renameBranch.mock.calls);
+      assert.isEmpty(fetchWorktreeBaseCommit.mock.calls);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect(
   "deletes a claimed worktree's branch when setup is cancelled before checkout returns",
   () =>
@@ -3704,10 +3754,43 @@ it.effect("refuses a new worktree whose explicit branch already exists", () =>
           Effect.as(true),
           Effect.orElseSucceed(() => false),
         ),
-      git: { listLocalBranchNames: () => git.listLocalBranchNames(cwd) },
+      git: {
+        listLocalBranchNames: () => git.listLocalBranchNames(cwd),
+        listWorktreeBranches: () => git.listWorktreeBranches(cwd),
+      },
     });
     yield* Effect.gen(function* () {
       const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const checkExisting = (branch: string) =>
+        launches
+          .checkWorktreeBase({
+            projectId,
+            // The base is ignored, so one that does not resolve cannot refuse the launch.
+            workspaceStrategy: {
+              type: "worktree",
+              baseRef: "no-such-base",
+              branch,
+              useExistingBranch: true,
+            },
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: () => [branch, "accepted"],
+              onFailure: (error) => [branch, error._tag],
+            }),
+          );
+      assert.deepEqual(
+        yield* Effect.forEach(
+          ["feature/idle", "feature/taken", "main", "feature/fresh"],
+          checkExisting,
+        ),
+        [
+          ["feature/idle", "accepted"],
+          ["feature/taken", "ThreadLaunchBranchInUseError"],
+          ["main", "ThreadLaunchBranchInUseError"],
+          ["feature/fresh", "ThreadLaunchBranchNotFoundError"],
+        ],
+      );
       const check = (branch: string, baseRef = "main") =>
         launches
           .checkWorktreeBase({

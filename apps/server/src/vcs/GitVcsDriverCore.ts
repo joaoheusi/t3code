@@ -137,7 +137,8 @@ const LIST_REFS_REFRESH_COALESCE_TTL = Duration.seconds(5);
 const LIST_REFS_REFRESH_FAILURE_COOLDOWN = Duration.seconds(30);
 const STATUS_DEFAULT_BRANCH_CACHE_TTL = Duration.minutes(5);
 const STATUS_ORIGIN_EXISTS_CACHE_TTL = Duration.minutes(5);
-const STATUS_UPSTREAM_REFRESH_ENV = Object.freeze({
+/** Fails instead of waiting on a credential prompt nobody can answer. */
+export const STATUS_UPSTREAM_REFRESH_ENV = Object.freeze({
   GCM_INTERACTIVE: "never",
   GIT_ASKPASS: "",
   GIT_TERMINAL_PROMPT: "0",
@@ -328,14 +329,19 @@ function paginateBranches(input: {
 }
 
 function parseWorktreeBranchPaths(stdout: string): ReadonlyMap<string, string> {
-  const worktreePaths = new Map<string, string>();
+  return new Map(parseWorktreeBranchRecords(stdout));
+}
+
+/** Every branch checkout, in listing order; `git worktree add -f` can check one branch out twice. */
+function parseWorktreeBranchRecords(stdout: string): Array<readonly [string, string]> {
+  const worktreePaths: Array<readonly [string, string]> = [];
   let currentPath: string | null = null;
   let currentBranch: string | null = null;
   let currentPrunable = false;
 
   const flush = () => {
     if (currentPath !== null && currentBranch !== null && !currentPrunable) {
-      worktreePaths.set(currentBranch, currentPath);
+      worktreePaths.push([currentBranch, currentPath]);
     }
     currentPath = null;
     currentBranch = null;
@@ -6577,6 +6583,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+  const listWorktreeBranches: GitVcsDriver.GitVcsDriver["Service"]["listWorktreeBranches"] = (
+    cwd,
+  ) =>
+    executeWorktreeList("GitVcsDriver.listWorktreeBranches", cwd, []).pipe(
+      Effect.map(({ stdout }) =>
+        parseWorktreeBranchRecords(stdout).map(([branch, worktreePath]) => ({
+          branch,
+          path: path.resolve(cwd, worktreePath),
+        })),
+      ),
+    );
+
   const withListRefsInvalidation = <A, E>(
     cwd: string,
     effect: Effect.Effect<A, E>,
@@ -6729,5 +6747,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }),
     listLocalBranchNames,
     listWorktreePaths,
+    listWorktreeBranches,
   });
 });

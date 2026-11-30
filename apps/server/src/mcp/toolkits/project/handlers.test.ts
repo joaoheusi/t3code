@@ -12,6 +12,7 @@ import {
   type ProjectScript,
   type RuntimeMode,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadShellSnapshot,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -45,6 +46,7 @@ import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as WorktreeReuseService from "../../WorktreeReuseService.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -64,6 +66,8 @@ const clientLaunchHarness = (input: {
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
+  /** Threads already in the project, which may hold a worktree a launch binds. */
+  readonly shells?: ReadonlyArray<OrchestrationV2ThreadShell>;
 }) => {
   const projectId = ProjectId.make("project:client-target");
   const modelSelection = {
@@ -118,6 +122,11 @@ const clientLaunchHarness = (input: {
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      getShellSnapshot: () =>
+        Effect.succeed({
+          threads: input.shells ?? [],
+          archivedThreads: [],
+        } as unknown as OrchestrationV2ThreadShellSnapshot),
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
@@ -198,7 +207,12 @@ const clientLaunchHarness = (input: {
     ),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
-  return { projectId, modelSelection, projectDefaults, dependencies: layerDependencies };
+  return {
+    projectId,
+    modelSelection,
+    projectDefaults,
+    dependencies: WorktreeReuseService.layer.pipe(Layer.provideMerge(layerDependencies)),
+  };
 };
 
 it.effect(
@@ -624,6 +638,155 @@ it.effect("a launch binds only an existing checkout that is one of the project's
       code: "invalid_request",
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a launch binds a worktree only when no other unsettled thread uses it", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-owner-" });
+    const repo = path.join(root, "repo");
+    const worktree = path.join(root, "feature");
+    yield* fileSystem.makeDirectory(repo);
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const shells: Array<OrchestrationV2ThreadShell> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+      workspaceRoot: repo,
+      shells,
+    });
+    const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provide(dependencies));
+    for (const args of [
+      ["init", "-b", "main"],
+      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+      ["worktree", "add", "-b", "feature", worktree],
+    ]) {
+      yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
+    }
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const launchInto = (clientRequestId: string) =>
+      toolkit
+        .handle("t3_thread_launch", {
+          title: "Fix",
+          projectId,
+          clientRequestId,
+          workspaceStrategy: { type: "existing_worktree", worktreePath: worktree },
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((result) => result.at(-1)?.result),
+        );
+    const owner = (id: ThreadId, overrides: Partial<OrchestrationV2ThreadShell>) =>
+      ({
+        id,
+        projectId,
+        title: "Owner",
+        worktreePath: worktree,
+        activeRunId: null,
+        status: "idle",
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: [],
+        latestRunId: null,
+        latestUserMessageAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        ...overrides,
+      }) as OrchestrationV2ThreadShell;
+
+    shells.push(
+      owner(ThreadId.make("thread:other"), {
+        status: "running",
+        activeRunId: "run-1",
+      } as Partial<OrchestrationV2ThreadShell>),
+    );
+    const refused = yield* launchInto("bind-other");
+    expect(refused).toMatchObject({ code: "worktree_in_use" });
+    expect(JSON.stringify(refused)).toContain("thread:other");
+    expect(launched).toHaveLength(0);
+
+    shells[0] = owner(ThreadId.make("thread:other"), { settledOverride: "settled" });
+    expect(yield* launchInto("bind-settled")).toMatchObject({ projectId });
+
+    // A retry is not refused by the running thread its own first attempt created.
+    shells.length = 0;
+    expect(yield* launchInto("bind-retry")).toMatchObject({ projectId });
+    shells.push(
+      owner(launched[1]!.threadId!, {
+        status: "running",
+        activeRunId: "run-2",
+      } as Partial<OrchestrationV2ThreadShell>),
+    );
+    expect(yield* launchInto("bind-retry")).toMatchObject({ projectId });
+    expect(yield* launchInto("bind-new")).toMatchObject({ code: "worktree_in_use" });
+    // Once accepted, a retry replays even after another thread took the checkout.
+    shells.push(
+      owner(ThreadId.make("thread:later"), {
+        status: "running",
+        activeRunId: "run-3",
+      } as Partial<OrchestrationV2ThreadShell>),
+    );
+    expect(yield* launchInto("bind-retry")).toMatchObject({ projectId });
+    expect(launched.map((launch) => launch.threadId)).toEqual([
+      launched[0]?.threadId,
+      launched[1]?.threadId,
+      launched[1]?.threadId,
+      launched[1]?.threadId,
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a launch on an existing branch needs the branch and a free checkout", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+      checkWorktreeBase: ({ projectId, workspaceStrategy }) =>
+        Effect.fail(
+          new ThreadLaunch.ThreadLaunchBranchInUseError({
+            projectId,
+            branch: workspaceStrategy.branch ?? "",
+            worktreePath: "/worktrees/feature",
+          }),
+        ),
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const launch = (branch?: string) =>
+      toolkit
+        .handle("t3_thread_launch", {
+          title: "Fix",
+          projectId,
+          workspaceStrategy: {
+            type: "worktree",
+            baseRef: "main",
+            useExistingBranch: true,
+            ...(branch === undefined ? {} : { branch }),
+          },
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((result) => result.at(-1)?.result),
+        );
+
+    expect(yield* launch()).toMatchObject({ code: "invalid_request" });
+    const held = yield* launch("feature");
+    expect(held).toMatchObject({ code: "worktree_in_use" });
+    expect(JSON.stringify(held)).toContain("/worktrees/feature");
+    expect(launched).toHaveLength(0);
+  }),
 );
 
 it.effect("a launch into a new worktree creates nothing when its base ref has no commit", () =>
