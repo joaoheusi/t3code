@@ -14,7 +14,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as NodeFS from "node:fs";
 
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -47,7 +46,11 @@ const owner = (
     ...overrides,
   }) as OrchestrationV2ThreadShell;
 
-const harness = (repo: string, shells: { current: ReadonlyArray<OrchestrationV2ThreadShell> }) => {
+const harness = (
+  repo: string,
+  repoKey: string,
+  shells: { current: ReadonlyArray<OrchestrationV2ThreadShell> },
+) => {
   const project = { id: projectId, title: "Reuse", workspaceRoot: repo } as Project;
   return WorktreeReuseService.layer.pipe(
     Layer.provideMerge(
@@ -56,9 +59,7 @@ const harness = (repo: string, shells: { current: ReadonlyArray<OrchestrationV2T
           getById: (id) => Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
           getByWorkspaceRoot: (root) =>
             Effect.succeed(
-              NodeFS.realpathSync(root) === NodeFS.realpathSync(repo)
-                ? Option.some(project)
-                : Option.none(),
+              root === repo || root === repoKey ? Option.some(project) : Option.none(),
             ),
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -95,7 +96,9 @@ const repositories = Effect.gen(function* () {
   const other = path.join(root, "other");
   const feature = path.join(root, "feature");
   const shells: { current: ReadonlyArray<OrchestrationV2ThreadShell> } = { current: [] };
-  const layer = harness(repo, shells);
+  // Git reports real paths, such as /private/var for macOS temporary folders.
+  const repoKey = path.join(yield* fileSystem.realPath(root), "repo");
+  const layer = harness(repo, repoKey, shells);
   const git = (cwd: string, ...args: ReadonlyArray<string>) =>
     GitVcsDriver.GitVcsDriver.pipe(
       Effect.flatMap((driver) =>
@@ -136,7 +139,7 @@ it.effect("a worktree's branch fast-forwards to origin only while nothing would 
   Effect.gen(function* () {
     const { repo, feature, shells, git, pushFrom, state, fastForward, fileSystem } =
       yield* repositories;
-    const realFeature = NodeFS.realpathSync(feature);
+    const realFeature = yield* fileSystem.realPath(feature);
     const target = { projectId, branch: "feature" };
     const originCommit = yield* pushFrom("feature");
 
@@ -149,7 +152,7 @@ it.effect("a worktree's branch fast-forwards to origin only while nothing would 
       behind: 1,
       worktrees: [{ dirty: false, owners: [] }],
     });
-    expect(NodeFS.realpathSync((yield* state(target)).worktrees[0]!.path)).toBe(realFeature);
+    expect(yield* fileSystem.realPath((yield* state(target)).worktrees[0]!.path)).toBe(realFeature);
     expect(yield* state({ worktreePath: feature })).toMatchObject({ projectId, branch: "feature" });
 
     yield* fileSystem.writeFileString(`${feature}/untracked.txt`, "work");

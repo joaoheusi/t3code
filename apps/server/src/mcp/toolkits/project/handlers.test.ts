@@ -677,8 +677,12 @@ it.effect("a launch binds a worktree only when no other unsettled thread uses it
           clientRequestId,
           workspaceStrategy: { type: "existing_worktree", worktreePath: worktree },
         })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies))
-        .pipe(Effect.map((result) => result.at(-1)?.result));
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((result) => result.at(-1)?.result),
+        );
     const owner = (id: ThreadId, overrides: Partial<OrchestrationV2ThreadShell>) =>
       ({
         id,
@@ -761,8 +765,12 @@ it.effect("a launch on an existing branch needs the branch and a free checkout",
             ...(branch === undefined ? {} : { branch }),
           },
         })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies))
-        .pipe(Effect.map((result) => result.at(-1)?.result));
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((result) => result.at(-1)?.result),
+        );
 
     expect(yield* launch()).toMatchObject({ code: "invalid_request" });
     const held = yield* launch("feature");
