@@ -250,7 +250,7 @@ it.effect("a branch with no worktree is reported and fast-forwarded as a ref", (
 
 it.effect("permanent mistakes are invalid requests and a failed fetch can be retried", () =>
   Effect.gen(function* () {
-    const { root, repo, git, state, fastForward } = yield* repositories;
+    const { root, repo, shells, git, state, fastForward } = yield* repositories;
 
     for (const target of [
       { projectId, branch: "missing" },
@@ -272,6 +272,18 @@ it.effect("permanent mistakes are invalid requests and a failed fetch can be ret
     expect(yield* fastForward({ projectId, branch: "local-only" }).pipe(Effect.flip)).toMatchObject(
       { code: "worktree_ahead" },
     );
+    // A thread in the checkout comes before what the fetch finds.
+    yield* git(repo, "worktree", "add", `${root}/local-only`, "local-only");
+    shells.current = [
+      owner(`${root}/local-only`, {
+        status: "running",
+        activeRunId: "run-1",
+      } as Partial<OrchestrationV2ThreadShell>),
+    ];
+    expect(yield* fastForward({ projectId, branch: "local-only" }).pipe(Effect.flip)).toMatchObject(
+      { code: "worktree_in_use" },
+    );
+    shells.current = [];
 
     yield* git(repo, "remote", "set-url", "origin", `${root}/gone.git`);
     const unreachable = yield* state({ projectId, branch: "feature" }).pipe(Effect.flip);

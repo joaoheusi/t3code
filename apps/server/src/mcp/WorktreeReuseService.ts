@@ -392,23 +392,28 @@ const make = Effect.gen(function* () {
       return yield* failure("invalid_request", `Branch "${branch}" was not found.`);
     if (!(yield* hasOrigin(cwd)))
       return yield* failure("invalid_request", "The project has no origin remote.");
-    const checkouts = (yield* worktreeBranches(cwd)).filter((entry) => entry.branch === branch);
-    // Merging in one checkout would leave the other behind its branch.
-    if (checkouts.length > 1)
-      return yield* failure(
-        "worktree_in_use",
-        `Branch "${branch}" is checked out in ${checkouts.map((entry) => entry.path).join(" and ")}.`,
-      );
-    const checkedOut = checkouts[0];
-    // Refusal order: in use, dirty, diverged, ahead.
-    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut, branch);
-    if (!(yield* fetchBranch(cwd, branch)))
+    /** Refusal order: in use, dirty, then the branch state. */
+    const refuseBusyCheckout = Effect.gen(function* () {
+      const checkouts = (yield* worktreeBranches(cwd)).filter((entry) => entry.branch === branch);
+      // Merging in one checkout would leave the other behind its branch.
+      if (checkouts.length > 1)
+        return yield* failure(
+          "worktree_in_use",
+          `Branch "${branch}" is checked out in ${checkouts.map((entry) => entry.path).join(" and ")}.`,
+        );
+      const checkout = checkouts[0];
+      if (checkout !== undefined) yield* refuseBusyWorktree(target.project, checkout, branch);
+      return checkout;
+    });
+    yield* refuseBusyCheckout;
+    const originHasBranch = yield* fetchBranch(cwd, branch);
+    // The fetch can outlast a thread or a new checkout starting on the branch.
+    const checkedOut = yield* refuseBusyCheckout;
+    if (!originHasBranch)
       return yield* failure(
         "worktree_ahead",
         `origin has no branch "${branch}", so its local commits exist only here.`,
       );
-    // The fetch can outlast a thread starting in the checkout.
-    if (checkedOut !== undefined) yield* refuseBusyWorktree(target.project, checkedOut, branch);
     const { ahead, behind, local, remote } = yield* aheadBehind(cwd, branch);
     if (ahead > 0 && behind > 0)
       return yield* failure(
@@ -430,9 +435,16 @@ const make = Effect.gen(function* () {
     };
     if (behind === 0) return result;
     if (checkedOut !== undefined) {
-      const head = yield* succeeded("rev-parse", checkedOut.path, ["rev-parse", "HEAD"]);
-      if (head !== local)
-        return yield* failure("worktree_in_use", `Branch "${branch}" moved while it was checked.`);
+      // Last check before the merge: the same branch, at the commit that was counted.
+      const [headRef, head] = yield* Effect.all([
+        run("symbolic-ref", checkedOut.path, ["symbolic-ref", "--quiet", "HEAD"]),
+        succeeded("rev-parse", checkedOut.path, ["rev-parse", "HEAD"]),
+      ]);
+      if (headRef.stdout.trim() !== `refs/heads/${branch}` || head !== local)
+        return yield* failure(
+          "worktree_in_use",
+          `${checkedOut.path} changed while it was checked.`,
+        );
       // Ignored files are invisible to the dirty check, so the merge must not overwrite them.
       yield* succeeded("merge", checkedOut.path, [
         "merge",
