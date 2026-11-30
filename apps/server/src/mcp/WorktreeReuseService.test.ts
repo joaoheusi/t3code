@@ -330,10 +330,9 @@ it.effect("outside clients read worktree state, and need write access to fast-fo
         ),
         Effect.provide(
           McpToolAccess.HandlersLayer.layer(WorktreeHandlers.layer).pipe(
-            Layer.provide(dependencies),
+            Layer.provideMerge(dependencies),
           ),
         ),
-        Effect.provide(dependencies),
       );
     };
 
