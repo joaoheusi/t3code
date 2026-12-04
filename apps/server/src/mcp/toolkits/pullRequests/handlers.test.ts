@@ -51,14 +51,17 @@ const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 const invocation = (
   capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
+  insideThread = true,
 ): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment-1"),
   requestNamespace: "provider-session-1",
-  thread: {
-    threadId: THREAD_ID,
-    providerSessionId: "provider-session-1",
-    providerInstanceId: ProviderInstanceId.make("codex"),
-  },
+  thread: insideThread
+    ? {
+        threadId: THREAD_ID,
+        providerSessionId: "provider-session-1",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      }
+    : undefined,
   client: undefined,
   capabilities: new Set(capabilities),
   issuedAt: 1,
@@ -223,6 +226,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     name: Name,
     params: Parameters<typeof toolkit.handle<Name>>[1],
     capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["pull-requests"],
+    insideThread = true,
   ) =>
     toolkit.handle(name, params).pipe(
       Stream.unwrap,
@@ -230,7 +234,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(
+        McpInvocationContext.McpInvocationContext,
+        invocation(capabilities, insideThread),
+      ),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -1002,6 +1009,34 @@ describe("source control tools", () => {
         .call("pull_request_read", { cursor: "not-a-cursor" })
         .pipe(Effect.flip);
       expect(invalid._tag).toBe("PullRequestCursorInvalidError");
+    }),
+  );
+
+  it.effect("read tools take threadId from a client outside a thread", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        thread: branchThread,
+        pullRequests: {
+          detail: () => Effect.succeed(detail),
+          activity: () => Effect.succeed(activity),
+          list: () =>
+            Effect.succeed({
+              viewers: {},
+              providers: [],
+              entries: [],
+              errors: [],
+              truncated: false,
+              nextCursors: {},
+            }),
+          checkLogs: () => Effect.succeed([]),
+        },
+      });
+      for (const name of ["pull_request_read", "pull_request_list", "ci_logs"] as const) {
+        yield* harness.call(name, { threadId: THREAD_ID }, ["pull-requests"], false);
+        yield* harness.call(name, {});
+        const error = yield* harness.call(name, {}, ["pull-requests"], false).pipe(Effect.flip);
+        expect(error._tag).toBe("PullRequestThreadRequiredError");
+      }
     }),
   );
 

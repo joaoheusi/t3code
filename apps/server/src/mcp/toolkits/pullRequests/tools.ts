@@ -57,13 +57,13 @@ const guideDependencies = [
 
 const watchDependencies = [...dependencies, PullRequestWatchService.PullRequestWatchService];
 
+const OptionalThreadId = Schema.optional(
+  ThreadId.annotate({ description: "Thread. Default: this thread." }),
+);
+
 export const PullRequestTargetInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
-  threadId: Schema.optional(
-    ThreadId.annotate({
-      description: "Thread. Default: this thread.",
-    }),
-  ),
+  threadId: OptionalThreadId,
   url: Schema.optional(TrimmedNonEmptyString),
   repository: Schema.optional(
     TrimmedNonEmptyString.annotate({
@@ -322,7 +322,7 @@ const LinkPullRequestsTool = Tool.make("link_pull_requests", {
     "Link several PRs to a thread. Use it instead of one `link_pull_request` per PR. URLs that are not PRs come back in `invalidUrls`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
-    threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
+    threadId: OptionalThreadId,
     urls: Schema.Array(TrimmedNonEmptyString).check(Schema.isMinLength(1)),
   }),
   success: LinkPullRequestsResult,
@@ -354,7 +354,7 @@ const UnlinkPullRequestsTool = Tool.make("unlink_pull_requests", {
     "Unlink a thread's PRs whose last known state is in `states`. Use it instead of one `unlink_pull_request` per PR. PRs with no known state stay linked.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
-    threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
+    threadId: OptionalThreadId,
     states: Schema.Array(PullRequestState).check(Schema.isMinLength(1)),
   }),
   success: UnlinkPullRequestsResult,
@@ -372,7 +372,7 @@ const ListThreadPullRequestsTool = Tool.make("list_thread_pull_requests", {
     "List a thread's PRs, with last known state and stack order (bottom to top). Not an end-of-work check.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
-    threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
+    threadId: OptionalThreadId,
     states: Schema.optional(Schema.Array(PullRequestState)),
     cursor: Schema.optional(Schema.String),
   }),
@@ -627,6 +627,7 @@ const ReadPullRequestTool = Tool.make("pull_request_read", {
   description: "Read a PR's state and check counts. `include` adds detail.",
   parameters: Schema.Struct({
     ...ThreadPullRequestInput.fields,
+    threadId: OptionalThreadId,
     include: Schema.optional(
       Schema.Array(PullRequestReadSection).annotate({
         description: "threads: unresolved review threads.",
@@ -650,6 +651,7 @@ const ListPullRequestsTool = Tool.make("pull_request_list", {
   description: "List PRs in this thread's repository, recently updated first.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: OptionalThreadId,
     state: Schema.optional(PullRequestListState.annotate({ description: "Default: open." })),
     involvement: Schema.optional(PullRequestInvolvement),
     query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
@@ -830,6 +832,7 @@ const CheckLogsTool = Tool.make("ci_logs", {
   description: "Read the tail of a PR's failing check logs, or one named check's.",
   parameters: Schema.Struct({
     ...ThreadPullRequestInput.fields,
+    threadId: OptionalThreadId,
     check: Schema.optional(TrimmedNonEmptyString),
     tailLines: Schema.optional(
       Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2000 })).annotate({
